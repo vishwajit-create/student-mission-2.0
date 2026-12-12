@@ -69,11 +69,16 @@ def _get_secret_key() -> str:
     env_key = os.environ.get("SM_SECRET_KEY")
     if env_key:
         return env_key
-    key_file = BASE_DIR / ".secret_key"
-    if key_file.exists():
-        return key_file.read_text(encoding="utf-8").strip()
+    for key_file in (BASE_DIR / ".secret_key", Path("/tmp/.sm_secret_key")):
+        if key_file.exists():
+            return key_file.read_text(encoding="utf-8").strip()
     new_key = secrets.token_urlsafe(48)
-    key_file.write_text(new_key, encoding="utf-8")
+    for key_file in (BASE_DIR / ".secret_key", Path("/tmp/.sm_secret_key")):
+        try:
+            key_file.write_text(new_key, encoding="utf-8")
+            return new_key
+        except OSError:
+            continue
     return new_key
 
 

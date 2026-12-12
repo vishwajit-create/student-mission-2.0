@@ -7,7 +7,6 @@ import sqlite3
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from app.auth import (
@@ -21,7 +20,7 @@ from app.auth import (
     verify_password,
 )
 from app.database import get_db, utc_now_iso
-from app.deps import get_current_user, get_optional_user, get_student_group_ids, resolve_upload_path
+from app.deps import get_current_user, get_optional_user, get_student_group_ids, serve_stored_file
 
 router = APIRouter(prefix="/api", tags=["public"])
 
@@ -132,12 +131,12 @@ def public_overview(conn: sqlite3.Connection = Depends(get_db)) -> dict:
 
 
 @router.get("/public/teacher-photo")
-def get_teacher_photo(conn: sqlite3.Connection = Depends(get_db)) -> FileResponse:
+def get_teacher_photo(conn: sqlite3.Connection = Depends(get_db)) -> Response:
     """Serve the educator's uploaded profile photo."""
     row = conn.execute("SELECT teacher_photo_path FROM site_settings WHERE id = 1").fetchone()
     if not row or not row["teacher_photo_path"]:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Teacher photo not uploaded.")
-    return FileResponse(resolve_upload_path(row["teacher_photo_path"]))
+    return serve_stored_file(row["teacher_photo_path"])
 
 
 @router.post("/public/enquiries", status_code=status.HTTP_201_CREATED)

@@ -6,8 +6,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from pydantic import BaseModel, Field
 
 from app.database import get_db, utc_now_iso
@@ -17,8 +16,8 @@ from app.deps import (
     get_student_group_ids,
     parse_iso_utc,
     require_student,
-    resolve_upload_path,
     save_upload_file,
+    serve_stored_file,
     student_can_access,
 )
 
@@ -160,15 +159,14 @@ def download_material(
     material_id: int,
     student: dict = Depends(require_student),
     conn: sqlite3.Connection = Depends(get_db),
-) -> FileResponse:
+) -> Response:
     """Download study material file only if student is in the target audience."""
     row = conn.execute("SELECT * FROM materials WHERE id = ?", (material_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Study material not found.")
     if not student_can_access(conn, int(student["id"]), row["target_all"], "material_groups", "material_id", material_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have access to this group material.")
-    path = resolve_upload_path(row["file_path"])
-    return FileResponse(path, filename=row["original_filename"] or path.name)
+    return serve_stored_file(row["file_path"], download_filename=row["original_filename"] or "material")
 
 
 @router.get("/mock-tests/{assessment_id}/qr")
@@ -176,7 +174,7 @@ def get_mock_test_qr(
     assessment_id: int,
     student: dict = Depends(require_student),
     conn: sqlite3.Connection = Depends(get_db),
-) -> FileResponse:
+) -> Response:
     """Serve the specific payment QR code for a mock test."""
     row = conn.execute(
         "SELECT * FROM assessments WHERE id = ? AND type = 'mock_test' AND is_published = 1",
@@ -186,7 +184,7 @@ def get_mock_test_qr(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mock test not found.")
     if not student_can_access(conn, int(student["id"]), row["target_all"], "assessment_groups", "assessment_id", assessment_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Mock test not available for your group.")
-    return FileResponse(resolve_upload_path(row["qr_image_path"]))
+    return serve_stored_file(row["qr_image_path"])
 
 
 @router.post("/mock-tests/{assessment_id}/pay", status_code=status.HTTP_201_CREATED)

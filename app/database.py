@@ -1,30 +1,53 @@
-"""SQLite database configuration, schema initialization, and seed data."""
+"""Database configuration supporting Supabase PostgreSQL (production/Vercel) and SQLite (local/tests)."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator, Optional
 
 from app.auth import hash_password, is_production
+from app.storage import put_bytes
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+_INITIALIZED_TARGETS: set[str] = set()
+
+_TABLES_WITH_ID = {
+    "users",
+    "groups",
+    "notices",
+    "materials",
+    "assessments",
+    "questions",
+    "mock_payments",
+    "attempts",
+    "enquiries",
+    "courses",
+    "mentors",
+    "track_records",
+}
+
+
+def get_database_url() -> str:
+    """Return PostgreSQL connection string (Supabase DATABASE_URL) if configured."""
+    return (
+        os.environ.get("DATABASE_URL", "").strip()
+        or os.environ.get("SUPABASE_DB_URL", "").strip()
+    )
+
+
+def is_postgres() -> bool:
+    """Return True when running against PostgreSQL instead of local SQLite."""
+    return bool(get_database_url())
 
 
 def get_db_path() -> Path:
-    """Return configured SQLite database path."""
+    """Return configured SQLite database path for local/test mode."""
     return Path(os.environ.get("SM_DB_PATH", str(BASE_DIR / "student_mission.db")))
-
-
-def get_upload_root() -> Path:
-    """Return configured upload root directory and ensure subdirectories exist."""
-    root = Path(os.environ.get("SM_UPLOAD_DIR", str(BASE_DIR / "uploads")))
-    for sub in ("materials", "qrs", "payments", "teacher"):
-        (root / sub).mkdir(parents=True, exist_ok=True)
-    return root
 
 
 def utc_now_iso() -> str:
@@ -32,8 +55,124 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def get_connection() -> sqlite3.Connection:
-    """Open a SQLite connection with row factory, WAL mode, busy timeout, and foreign keys enabled."""
+class _CompatRow(dict):
+    """Dictionary row that also supports integer positional indexing like sqlite3.Row."""
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+
+def _qmark_to_percent(sql: str) -> str:
+    """Convert SQLite '?' placeholders outside single-quoted literals to Postgres '%s'."""
+    out: list[str] = []
+    in_single = False
+    i = 0
+    length = len(sql)
+    while i < length:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            if in_single and i + 1 < length and sql[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            in_single = not in_single
+        elif ch == "?" and not in_single:
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class _PgCursor:
+    """Wrapper around psycopg cursor offering sqlite3-compatible API."""
+
+    def __init__(self, raw_cursor: Any) -> None:
+        self._cur = raw_cursor
+        self.lastrowid: Optional[int] = None
+
+    @property
+    def rowcount(self) -> int:
+        return int(self._cur.rowcount or 0)
+
+    def fetchone(self) -> Optional[_CompatRow]:
+        row = self._cur.fetchone()
+        if row is None:
+            return None
+        return _CompatRow(row)
+
+    def fetchall(self) -> list[_CompatRow]:
+        return [_CompatRow(r) for r in self._cur.fetchall()]
+
+
+class _PgConnection:
+    """Wrapper around psycopg connection offering sqlite3-compatible API."""
+
+    def __init__(self, raw_conn: Any) -> None:
+        self._conn = raw_conn
+
+    def execute(self, sql: str, params: tuple | list = ()) -> _PgCursor:
+        pg_sql = _qmark_to_percent(sql)
+        cur = self._conn.cursor()
+
+        m = re.match(r"^\s*INSERT\s+INTO\s+([a-zA-Z_][a-zA-Z0-9_]*)", pg_sql, re.IGNORECASE)
+        needs_id = (
+            m is not None
+            and m.group(1).lower() in _TABLES_WITH_ID
+            and "RETURNING" not in pg_sql.upper()
+            and "ON CONFLICT" not in pg_sql.upper()
+        )
+        if needs_id:
+            pg_sql = f"{pg_sql.rstrip().rstrip(';')} RETURNING id"
+
+        cur.execute(pg_sql, tuple(params))
+        wrapped = _PgCursor(cur)
+        if needs_id:
+            inserted = cur.fetchone()
+            if inserted and "id" in inserted:
+                wrapped.lastrowid = int(inserted["id"])
+        return wrapped
+
+    def executemany(self, sql: str, seq_of_params: list[tuple] | tuple[tuple, ...]) -> None:
+        pg_sql = _qmark_to_percent(sql)
+        cur = self._conn.cursor()
+        cur.executemany(pg_sql, seq_of_params)
+
+    def executescript(self, ddl_script: str) -> None:
+        cur = self._conn.cursor()
+        for stmt in ddl_script.split(";"):
+            clean = stmt.strip()
+            if clean:
+                cur.execute(clean)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def get_connection() -> Any:
+    """Open a Supabase PostgreSQL connection (when DATABASE_URL is set) or SQLite connection."""
+    db_url = get_database_url()
+    if db_url:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        raw = psycopg.connect(
+            db_url,
+            row_factory=dict_row,
+            prepare_threshold=None,
+            connect_timeout=10,
+        )
+        return _PgConnection(raw)
+
     db_path = get_db_path()
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=10.0)
@@ -44,8 +183,15 @@ def get_connection() -> sqlite3.Connection:
     return conn
 
 
-def get_db() -> Iterator[sqlite3.Connection]:
-    """FastAPI dependency yielding a SQLite connection."""
+def _current_target_key() -> str:
+    return get_database_url() or str(get_db_path())
+
+
+def get_db() -> Iterator[Any]:
+    """FastAPI dependency yielding a DB connection after ensuring schema initialization."""
+    target = _current_target_key()
+    if target not in _INITIALIZED_TARGETS:
+        init_db()
     conn = get_connection()
     try:
         yield conn
@@ -53,7 +199,7 @@ def get_db() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-SCHEMA_SQL = """
+SQLITE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -266,12 +412,16 @@ CREATE TABLE IF NOT EXISTS track_records (
 );
 """
 
+POSTGRES_SCHEMA_SQL = (
+    SQLITE_SCHEMA_SQL
+    .replace("INTEGER PRIMARY KEY AUTOINCREMENT", "INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY")
+    .replace(" REAL ", " DOUBLE PRECISION ")
+)
 
-def _generate_sample_qr_svg(qr_dir: Path) -> str:
-    """Create a crisp sample UPI QR SVG placeholder for seeded paid mock test."""
-    qr_file = qr_dir / "sample-mock-qr.svg"
-    if not qr_file.exists():
-        svg = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 220" width="220" height="220">
+
+def _seed_sample_qr_svg() -> str:
+    """Create and persist a sample UPI QR SVG for seeded paid mock test."""
+    svg = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 220" width="220" height="220">
   <rect width="220" height="220" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="2"/>
   <rect x="18" y="18" width="56" height="56" rx="6" fill="none" stroke="#0f172a" stroke-width="8"/>
   <rect x="34" y="34" width="24" height="24" rx="2" fill="#0f172a"/>
@@ -292,19 +442,25 @@ def _generate_sample_qr_svg(qr_dir: Path) -> str:
     <rect x="136" y="178" width="18" height="20"/><rect x="166" y="176" width="34" height="22"/>
   </g>
 </svg>"""
-        qr_file.write_text(svg, encoding="utf-8")
-    return "qrs/sample-mock-qr.svg"
+    rel = "qrs/sample-mock-qr.svg"
+    put_bytes(rel, svg.encode("utf-8"), content_type="image/svg+xml")
+    return rel
 
 
 def init_db() -> None:
-    """Create tables and seed initial admin, sample groups, courses, notices, quiz, and paid mock test."""
-    upload_root = get_upload_root()
+    """Create tables and seed initial admin, courses, and optional demo content."""
     conn = get_connection()
+    pg = is_postgres()
     try:
-        conn.executescript(SCHEMA_SQL)
+        if pg:
+            conn.execute("SELECT pg_advisory_lock(202602)")
+            conn.executescript(POSTGRES_SCHEMA_SQL)
+        else:
+            conn.executescript(SQLITE_SCHEMA_SQL)
+
         now = utc_now_iso()
 
-        # Seed default Admin (configured via env in production) and optional demo data
+        # Seed default Admin and optional demo data
         user_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         if user_count == 0:
             admin_email = os.environ.get("SM_ADMIN_EMAIL", "admin@studentmission.in").strip().lower()
@@ -334,7 +490,6 @@ def init_db() -> None:
                 )
                 s2_id = s2_cur.lastrowid
 
-                # Seed Groups
                 g1_id = conn.execute(
                     "INSERT INTO groups (name, description, created_at) VALUES (?, ?, ?)",
                     ("Foundation Batch (6th-10th)", "School foundation & Olympiad strong fundamentals batch", now),
@@ -351,7 +506,6 @@ def init_db() -> None:
                 conn.execute("INSERT INTO student_groups (student_id, group_id) VALUES (?, ?)", (s1_id, g1_id))
                 conn.execute("INSERT INTO student_groups (student_id, group_id) VALUES (?, ?)", (s2_id, g2_id))
 
-                # Seed Notices
                 conn.execute(
                     "INSERT INTO notices (title, body, priority, target_all, created_by, created_at) VALUES (?, ?, 'urgent', 1, ?, ?)",
                     (
@@ -372,25 +526,24 @@ def init_db() -> None:
                 ).lastrowid
                 conn.execute("INSERT INTO notice_groups (notice_id, group_id) VALUES (?, ?)", (n2_id, g1_id))
 
-                # Seed Sample Study Material
-                sample_mat = upload_root / "materials" / "foundation-formula-sheet.txt"
-                if not sample_mat.exists():
-                    sample_mat.write_text(
-                        "STUDENT MISSION 2.0 - FOUNDATION FORMULA HANDBOOK\n"
-                        "=================================================\n"
-                        "1. Algebraic Identities: (a+b)^2 = a^2 + 2ab + b^2\n"
-                        "2. Pythagoras Theorem: a^2 + b^2 = c^2\n"
-                        "3. Simple Interest: SI = (P * R * T) / 100\n"
-                        "4. Speed = Distance / Time\n",
-                        encoding="utf-8",
-                    )
+                sample_mat_bytes = (
+                    "STUDENT MISSION 2.0 - FOUNDATION FORMULA HANDBOOK\n"
+                    "=================================================\n"
+                    "1. Algebraic Identities: (a+b)^2 = a^2 + 2ab + b^2\n"
+                    "2. Pythagoras Theorem: a^2 + b^2 = c^2\n"
+                    "3. Simple Interest: SI = (P * R * T) / 100\n"
+                    "4. Speed = Distance / Time\n"
+                ).encode("utf-8")
+                mat_rel = "materials/foundation-formula-sheet.txt"
+                put_bytes(mat_rel, sample_mat_bytes, content_type="text/plain")
+
                 m1_id = conn.execute(
                     "INSERT INTO materials (title, subject, description, file_path, original_filename, external_url, target_all, created_by, created_at) VALUES (?, ?, ?, ?, ?, '', 0, ?, ?)",
                     (
                         "Foundation Quick Formula Sheet",
                         "Mathematics",
                         "Essential algebra, geometry, and arithmetic formulas for Foundation Batch.",
-                        "materials/foundation-formula-sheet.txt",
+                        mat_rel,
                         "foundation-formula-sheet.txt",
                         admin_id,
                         now,
@@ -398,7 +551,6 @@ def init_db() -> None:
                 ).lastrowid
                 conn.execute("INSERT INTO material_groups (material_id, group_id) VALUES (?, ?)", (m1_id, g1_id))
 
-                # Seed Free Timed Quiz (for All Students)
                 quiz_id = conn.execute(
                     """INSERT INTO assessments
                     (title, description, type, time_limit_minutes, negative_marking, allow_retakes, price_inr, qr_image_path, upi_id, target_all, is_published, created_by, created_at)
@@ -425,8 +577,7 @@ def init_db() -> None:
                         (quiz_id, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], idx),
                     )
 
-                # Seed Paid Mock Test with QR Code (All Students, ₹99, Unlimited retakes after approval)
-                qr_rel = _generate_sample_qr_svg(upload_root / "qrs")
+                qr_rel = _seed_sample_qr_svg()
                 mock_id = conn.execute(
                     """INSERT INTO assessments
                     (title, description, type, time_limit_minutes, negative_marking, allow_retakes, price_inr, qr_image_path, upi_id, target_all, is_published, created_by, created_at)
@@ -456,8 +607,7 @@ def init_db() -> None:
                     )
 
         # Seed Courses (Strictly NO 11th/12th and NO Crash Courses)
-        course_count = conn.execute("SELECT COUNT(*) FROM courses").fetchone()[0]
-        if course_count == 0:
+        if conn.execute("SELECT COUNT(*) FROM courses").fetchone()[0] == 0:
             seeded_courses = [
                 (
                     "Foundation Mastery (Classes 6th–8th)",
@@ -587,5 +737,12 @@ def init_db() -> None:
             )
 
         conn.commit()
+        _INITIALIZED_TARGETS.add(_current_target_key())
     finally:
+        if pg:
+            try:
+                conn.execute("SELECT pg_advisory_unlock(202602)")
+                conn.commit()
+            except Exception:
+                pass
         conn.close()

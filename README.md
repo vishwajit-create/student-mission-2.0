@@ -1,6 +1,6 @@
 # Student Mission 2.0 Coaching Platform
 
-Full-stack coaching website, **Admin Panel**, and **Student Portal** built with **FastAPI**, **SQLite**, and modern **HTML5/CSS3/ES6 JavaScript**.
+Full-stack coaching website, **Admin Panel**, and **Student Portal** built with **FastAPI**, **Supabase (PostgreSQL + Storage)** or **SQLite**, and responsive **HTML5/CSS3/ES6 JavaScript**.
 
 ## Key Features
 - **Public Coaching Website (`/`):**
@@ -21,12 +21,14 @@ Full-stack coaching website, **Admin Panel**, and **Student Portal** built with 
   - Take **Timed Quizzes** with live server-enforced countdown timer & auto-submit.
   - Pay via **Mock Test QR Code**, submit UTR + screenshot, and take **unlimited mock test attempts** once approved by Admin.
 
-## Local Development Setup
+---
+
+## Local Development Setup (Zero Cloud Setup Needed)
 1. Install dependencies:
    ```powershell
-   python -m pip install -r requirements.txt
+   python -m pip install -r requirements-dev.txt
    ```
-2. Start the server:
+2. Start the server (automatically uses local `student_mission.db` and `uploads/`):
    ```powershell
    python -m uvicorn app.main:app --reload --port 8000
    ```
@@ -35,37 +37,38 @@ Full-stack coaching website, **Admin Panel**, and **Student Portal** built with 
    - Student Portal: `http://127.0.0.1:8000/student`
    - Admin Panel: `http://127.0.0.1:8000/admin`
 
-### Local Development Accounts (Disabled Automatically in Production)
-- **Admin:** `admin@studentmission.in` / `Admin@123`
-- **Demo Student:** `student@studentmission.in` / `Student@123`
+*(Local dev default credentials: Admin `admin@studentmission.in` / `Admin@123`, Demo Student `student@studentmission.in` / `Student@123`. Disabled automatically when `SM_ENV=production`.)*
 
-## Production Deployment
+---
 
-Copy `.env.example` to `.env` (or configure these variables in your hosting platform):
-- `SM_ENV=production` (disables demo login hints, disables demo student seeding, disables `/docs` & `/redoc`)
-- `SM_SECRET_KEY=<long-random-string>`
-- `SM_ADMIN_EMAIL=<your-admin-email>`
-- `SM_ADMIN_PASSWORD=<strong-initial-admin-password>`
-- `SM_COOKIE_SECURE=true` (when served over HTTPS)
-- `SM_SEED_DEMO_DATA=false`
-- `SM_DB_PATH=/data/student_mission.db` and `SM_UPLOAD_DIR=/data/uploads` (mount a persistent disk at `/data`)
+## Deploy Live on Vercel + Supabase (Recommended Free-Tier Cloud)
 
-### Option 1: Deploy with Docker
-```bash
-docker build -t student-mission .
-docker run -d -p 8000:8000 \
-  -v sm_data:/data \
-  --env-file .env \
-  student-mission
-```
+### Step 1: Create a Supabase Project
+1. Sign in to [Supabase](https://supabase.com) and create a new project.
+2. Copy your **Postgres Connection String** (*Project Settings → Database → Connection string → Transaction Pooler (port 6543)*).
+3. Copy your **Project URL** and **Service Role Key** (*Project Settings → API*).
 
-### Option 2: Deploy on Render
-This repo includes [render.yaml](render.yaml) with a persistent `/data` disk and `/health` check configured out of the box. Connect the GitHub repository in Render as a Blueprint and set `SM_ADMIN_PASSWORD`.
+### Step 2: Import to Vercel
+1. Go to [Vercel](https://vercel.com), click **Add New → Project**, and import `vishwajit-create/student-mission-2.0`.
+2. Add these **Environment Variables** in Vercel Project Settings:
+   - `SM_ENV` = `production`
+   - `SM_COOKIE_SECURE` = `true`
+   - `SM_SEED_DEMO_DATA` = `false`
+   - `SM_SECRET_KEY` = *(any random 32+ character string)*
+   - `SM_ADMIN_EMAIL` = *(your admin email)*
+   - `SM_ADMIN_PASSWORD` = *(your strong admin password)*
+   - `DATABASE_URL` = *(your Supabase Pooler Postgres URI)*
+   - `SUPABASE_URL` = *(your Supabase Project URL)*
+   - `SUPABASE_SERVICE_ROLE_KEY` = *(your Supabase `service_role` key)*
+   - `SM_SUPABASE_BUCKET` = `student-mission`
+3. Click **Deploy**. On the first request, the app automatically creates all PostgreSQL tables, creates the private Supabase Storage bucket, and seeds your Admin user and default batches.
 
-### Option 3: VPS / Bare Metal (Behind Nginx/Caddy HTTPS)
-```bash
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips="*"
-```
+> **Note on Vercel File Upload Limit:** Vercel serverless functions cap request payloads at 4.5 MB (enforced at 4 MB by default). For large study material PDFs (> 4 MB), paste a Google Drive / cloud share link in the **External Resource URL** field when publishing Study Material.
+
+---
+
+## Alternative Deployment: Render / Docker / VPS
+This repo also includes [render.yaml](render.yaml), [Dockerfile](Dockerfile), and [Procfile](Procfile) if you prefer hosting with local SQLite + a `/data` persistent disk.
 
 ## Running Automated Tests
 ```powershell

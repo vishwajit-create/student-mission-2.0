@@ -2,20 +2,27 @@
 
 from __future__ import annotations
 
-import sqlite3
+import mimetypes
+import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
-from fastapi import Cookie, Depends, HTTPException, UploadFile, status
+from fastapi import Cookie, Depends, HTTPException, Response, UploadFile, status
 
 from app.auth import SESSION_COOKIE_NAME, fetch_user_from_cookie
-from app.database import get_db, get_upload_root, utc_now_iso
+from app.database import get_db, utc_now_iso
+from app.storage import get_bytes, put_bytes
 
 ALLOWED_MATERIAL_EXTS = {".pdf", ".txt", ".doc", ".docx", ".ppt", ".pptx", ".png", ".jpg", ".jpeg"}
 ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_UPLOAD_BYTES = int(
+    os.environ.get(
+        "SM_MAX_UPLOAD_BYTES",
+        str(4 * 1024 * 1024 if os.environ.get("VERCEL") else 10 * 1024 * 1024),
+    )
+)
 
 
 def get_optional_user(
@@ -95,28 +102,24 @@ async def save_upload_file(
     if not data:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded file is empty.")
     if len(data) > max_bytes:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File exceeds 10 MB size limit.")
+        limit_mb = max(1, round(max_bytes / (1024 * 1024), 1))
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"File exceeds {limit_mb} MB size limit.")
 
-    upload_root = get_upload_root()
-    target_dir = (upload_root / subdir).resolve()
-    target_dir.mkdir(parents=True, exist_ok=True)
     safe_name = f"{uuid.uuid4().hex}{ext}"
-    dest = (target_dir / safe_name).resolve()
-    if not dest.is_relative_to(upload_root.resolve()):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid upload path.")
-    dest.write_bytes(data)
-    return f"{subdir}/{safe_name}", original_name
+    relative_path = f"{subdir}/{safe_name}"
+    mime = upload.content_type or mimetypes.guess_type(original_name)[0] or "application/octet-stream"
+    put_bytes(relative_path, data, content_type=mime)
+    return relative_path, original_name
 
 
-def resolve_upload_path(relative_path: str) -> Path:
-    """Resolve a stored relative upload path safely within the upload root."""
-    if not relative_path:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.")
-    root = get_upload_root().resolve()
-    candidate = (root / relative_path).resolve()
-    if not candidate.is_relative_to(root) or not candidate.is_file():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.")
-    return candidate
+def serve_stored_file(relative_path: str, download_filename: Optional[str] = None) -> Response:
+    """Serve a stored file from Supabase Storage or local disk."""
+    data, media_type = get_bytes(relative_path)
+    headers: dict[str, str] = {}
+    if download_filename:
+        safe_fn = Path(download_filename).name.replace('"', "")
+        headers["Content-Disposition"] = f'attachment; filename="{safe_fn}"'
+    return Response(content=data, media_type=media_type, headers=headers)
 
 
 def parse_iso_utc(ts: str) -> datetime:

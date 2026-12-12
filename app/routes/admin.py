@@ -8,17 +8,16 @@ import json
 import sqlite3
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from pydantic import BaseModel, Field
 
 from app.database import get_db, utc_now_iso
 from app.deps import (
     ALLOWED_IMAGE_EXTS,
     ALLOWED_MATERIAL_EXTS,
-    resolve_upload_path,
     require_admin,
     save_upload_file,
+    serve_stored_file,
 )
 
 router = APIRouter(prefix="/api/admin", tags=["admin"], dependencies=[Depends(require_admin)])
@@ -471,13 +470,12 @@ async def create_material(
 
 
 @router.get("/materials/{material_id}/file")
-def download_material_admin(material_id: int, conn: sqlite3.Connection = Depends(get_db)) -> FileResponse:
+def download_material_admin(material_id: int, conn: sqlite3.Connection = Depends(get_db)) -> Response:
     """Download study material file as Admin."""
     row = conn.execute("SELECT file_path, original_filename FROM materials WHERE id = ?", (material_id,)).fetchone()
     if not row or not row["file_path"]:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Material file not found.")
-    path = resolve_upload_path(row["file_path"])
-    return FileResponse(path, filename=row["original_filename"] or path.name)
+    return serve_stored_file(row["file_path"], download_filename=row["original_filename"] or "material")
 
 
 @router.delete("/materials/{material_id}")
@@ -786,12 +784,12 @@ def delete_question(question_id: int, conn: sqlite3.Connection = Depends(get_db)
 
 
 @router.get("/assessments/{assessment_id}/qr")
-def preview_assessment_qr(assessment_id: int, conn: sqlite3.Connection = Depends(get_db)) -> FileResponse:
+def preview_assessment_qr(assessment_id: int, conn: sqlite3.Connection = Depends(get_db)) -> Response:
     """Serve mock test QR image to Admin."""
     row = conn.execute("SELECT qr_image_path FROM assessments WHERE id = ?", (assessment_id,)).fetchone()
     if not row or not row["qr_image_path"]:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="QR image not found.")
-    return FileResponse(resolve_upload_path(row["qr_image_path"]))
+    return serve_stored_file(row["qr_image_path"])
 
 
 @router.get("/assessments/{assessment_id}/results")
@@ -836,12 +834,12 @@ def list_payments(status_filter: Optional[str] = None, conn: sqlite3.Connection 
 
 
 @router.get("/payments/{payment_id}/screenshot")
-def view_payment_screenshot(payment_id: int, conn: sqlite3.Connection = Depends(get_db)) -> FileResponse:
+def view_payment_screenshot(payment_id: int, conn: sqlite3.Connection = Depends(get_db)) -> Response:
     """Serve uploaded payment proof screenshot to Admin."""
     row = conn.execute("SELECT screenshot_path FROM mock_payments WHERE id = ?", (payment_id,)).fetchone()
     if not row or not row["screenshot_path"]:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payment screenshot not found.")
-    return FileResponse(resolve_upload_path(row["screenshot_path"]))
+    return serve_stored_file(row["screenshot_path"])
 
 
 @router.post("/payments/{payment_id}/review")
