@@ -1,0 +1,425 @@
+"""End-to-end API tests for Student Mission 2.0 platform."""
+
+from __future__ import annotations
+
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+
+@pytest.fixture()
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    db_file = tmp_path / "test_sm.db"
+    upload_dir = tmp_path / "uploads"
+    monkeypatch.setenv("SM_DB_PATH", str(db_file))
+    monkeypatch.setenv("SM_UPLOAD_DIR", str(upload_dir))
+    monkeypatch.setenv("SM_SECRET_KEY", "test-secret-key-for-pytest")
+
+    from app.main import app
+
+    with TestClient(app) as tc:
+        yield tc
+
+
+def _login(tc: TestClient, email: str, password: str) -> None:
+    res = tc.post("/api/auth/login", json={"email": email, "password": password})
+    assert res.status_code == 200, res.text
+
+
+def test_public_overview_has_no_crash_course_or_11_12(client: TestClient) -> None:
+    res = client.get("/api/public/overview")
+    assert res.status_code == 200
+    data = res.json()
+    serialized = str(data["courses"]).lower()
+    assert "crash" not in serialized
+    assert "11th" not in serialized
+    assert "12th" not in serialized
+
+    enq = client.post(
+        "/api/public/enquiries",
+        json={
+            "name": "Test Parent",
+            "phone": "9876543210",
+            "target_program": "Foundation Mastery (Classes 6th–8th)",
+            "mode": "Offline",
+            "message": "Need batch timings",
+        },
+    )
+    assert enq.status_code == 201
+
+
+def test_group_targeted_notices_and_materials(client: TestClient) -> None:
+    # Seeded: student@studentmission.in is in Group 1 (Foundation), priya@studentmission.in is in Group 2 (Competitive)
+    _login(client, "admin@studentmission.in", "Admin@123")
+
+    # Publish group-1-only notice
+    n_res = client.post(
+        "/api/admin/notices",
+        json={
+            "title": "Group 1 Only Notice",
+            "body": "Secret Group 1 update",
+            "priority": "urgent",
+            "target_all": False,
+            "group_ids": [1],
+        },
+    )
+    assert n_res.status_code == 201
+
+    # Publish group-1-only study material
+    m_res = client.post(
+        "/api/admin/materials",
+        data={
+            "title": "Group 1 Math Notes",
+            "subject": "Math",
+            "description": "Group 1 PDF",
+            "target_all": "false",
+            "group_ids": "[1]",
+            "external_url": "",
+        },
+        files={"file": ("group1.txt", b"Group 1 secret notes", "text/plain")},
+    )
+    assert m_res.status_code == 201
+    mat_id = m_res.json()["id"]
+
+    # Student 1 (in Group 1) sees it and can download
+    _login(client, "student@studentmission.in", "Student@123")
+    d1 = client.get("/api/student/dashboard").json()
+    assert any(n["title"] == "Group 1 Only Notice" for n in d1["notices"])
+    assert any(m["id"] == mat_id for m in d1["materials"])
+    dl1 = client.get(f"/api/student/materials/{mat_id}/download")
+    assert dl1.status_code == 200
+    assert b"Group 1 secret notes" in dl1.content
+
+    # Student 2 (in Group 2) does NOT see it and is blocked from downloading
+    _login(client, "priya@studentmission.in", "Student@123")
+    d2 = client.get("/api/student/dashboard").json()
+    assert not any(n["title"] == "Group 1 Only Notice" for n in d2["notices"])
+    assert not any(m["id"] == mat_id for m in d2["materials"])
+    dl2 = client.get(f"/api/student/materials/{mat_id}/download")
+    assert dl2.status_code == 403
+
+
+def test_timed_quiz_scoring_and_server_deadline(client: TestClient) -> None:
+    _login(client, "admin@studentmission.in", "Admin@123")
+    q_res = client.post(
+        "/api/admin/assessments",
+        data={
+            "title": "Timed Algebra Quiz",
+            "description": "Quick algebra check",
+            "type": "quiz",
+            "time_limit_minutes": "5",
+            "negative_marking": "0.5",
+            "allow_retakes": "true",
+            "target_all": "true",
+            "is_published": "true",
+            "questions_json": (
+                '[{"question_text":"2+3=?","option_a":"4","option_b":"5","option_c":"6","option_d":"7",'
+                '"correct_option":"B","marks":2,"explanation":"2+3=5"},'
+                '{"question_text":"3*4=?","option_a":"10","option_b":"11","option_c":"12","option_d":"14",'
+                '"correct_option":"C","marks":2,"explanation":"3*4=12"}]'
+            ),
+        },
+    )
+    assert q_res.status_code == 201
+    quiz_id = q_res.json()["id"]
+
+    _login(client, "student@studentmission.in", "Student@123")
+    start = client.post(f"/api/student/assessments/{quiz_id}/start")
+    assert start.status_code == 200
+    payload = start.json()
+    attempt_id = payload["attempt"]["id"]
+    assert payload["remaining_seconds"] > 0
+    # Ensure answer key is hidden while attempt is in progress
+    assert "correct_option" not in payload["questions"][0]
+
+    q1_id = payload["questions"][0]["id"]
+    q2_id = payload["questions"][1]["id"]
+    sub = client.post(
+        f"/api/student/attempts/{attempt_id}/submit",
+        json={"answers": {str(q1_id): "B", str(q2_id): "A"}},  # 1 right (+2), 1 wrong (-0.5) = 1.5
+    )
+    assert sub.status_code == 200
+    graded = sub.json()
+    assert graded["attempt"]["score"] == 1.5
+    assert graded["attempt"]["correct_count"] == 1
+    assert graded["attempt"]["wrong_count"] == 1
+
+    # Now start a second attempt and simulate server timer expiry
+    start2 = client.post(f"/api/student/assessments/{quiz_id}/start").json()
+    att2_id = start2["attempt"]["id"]
+    client.post(f"/api/student/attempts/{att2_id}/save", json={"answers": {str(q1_id): "B"}})
+
+    from app.database import get_connection
+
+    conn = get_connection()
+    past = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+    conn.execute("UPDATE attempts SET expires_at = ? WHERE id = ?", (past, att2_id))
+    conn.commit()
+    conn.close()
+
+    # Checking attempt past deadline auto-finalizes with timed_out
+    expired = client.get(f"/api/student/attempts/{att2_id}").json()
+    assert expired["attempt"]["status"] == "timed_out"
+    assert expired["attempt"]["score"] == 2.0
+
+
+def test_paid_mock_test_qr_approval_and_unlimited_attempts(client: TestClient) -> None:
+    _login(client, "admin@studentmission.in", "Admin@123")
+    m_res = client.post(
+        "/api/admin/assessments",
+        data={
+            "title": "Pro Paid Mock #99",
+            "description": "Paid mock test with QR",
+            "type": "mock_test",
+            "time_limit_minutes": "10",
+            "negative_marking": "0",
+            "price_inr": "149",
+            "upi_id": "sm2@upi",
+            "target_all": "true",
+            "is_published": "true",
+            "questions_json": (
+                '[{"question_text":"Capital of India?","option_a":"Mumbai","option_b":"New Delhi",'
+                '"option_c":"Kolkata","option_d":"Chennai","correct_option":"B","marks":4,"explanation":"New Delhi"}]'
+            ),
+        },
+        files={"qr_image": ("mock-qr.png", b"\x89PNG\r\n\x1a\nfakeqrdata", "image/png")},
+    )
+    assert m_res.status_code == 201
+    mock_id = m_res.json()["id"]
+
+    # Student cannot start before paying
+    _login(client, "student@studentmission.in", "Student@123")
+    blocked = client.post(f"/api/student/assessments/{mock_id}/start")
+    assert blocked.status_code == 403
+
+    # Student can fetch QR image
+    qr_res = client.get(f"/api/student/mock-tests/{mock_id}/qr")
+    assert qr_res.status_code == 200
+    assert qr_res.content.startswith(b"\x89PNG")
+
+    # Student submits UTR + screenshot
+    pay_res = client.post(
+        f"/api/student/mock-tests/{mock_id}/pay",
+        data={"utr_number": "UTR9988776655"},
+        files={"screenshot": ("pay.png", b"\x89PNG\r\n\x1a\nfakepay", "image/png")},
+    )
+    assert pay_res.status_code == 201
+    payment_id = pay_res.json()["payment_id"]
+
+    # Still blocked while pending
+    assert client.post(f"/api/student/assessments/{mock_id}/start").status_code == 403
+
+    # Duplicate UTR rejected for another student
+    _login(client, "priya@studentmission.in", "Student@123")
+    dup_res = client.post(
+        f"/api/student/mock-tests/{mock_id}/pay",
+        data={"utr_number": "UTR9988776655"},
+        files={"screenshot": ("pay2.png", b"\x89PNG\r\n\x1a\nfakepay2", "image/png")},
+    )
+    assert dup_res.status_code == 409
+
+    # Admin views screenshot & approves student 1 payment
+    _login(client, "admin@studentmission.in", "Admin@123")
+    shot_res = client.get(f"/api/admin/payments/{payment_id}/screenshot")
+    assert shot_res.status_code == 200
+    approve_res = client.post(
+        f"/api/admin/payments/{payment_id}/review",
+        json={"action": "approve", "admin_note": "Verified in bank statement"},
+    )
+    assert approve_res.status_code == 200
+    assert approve_res.json()["status"] == "approved"
+
+    # Student 1 now takes the paid mock test MULTIPLE times (unlimited attempts!)
+    _login(client, "student@studentmission.in", "Student@123")
+    for expected_opt, expected_score in [("A", 0.0), ("B", 4.0)]:
+        st = client.post(f"/api/student/assessments/{mock_id}/start")
+        assert st.status_code == 200
+        att = st.json()
+        qid = att["questions"][0]["id"]
+        sub = client.post(
+            f"/api/student/attempts/{att['attempt']['id']}/submit",
+            json={"answers": {str(qid): expected_opt}},
+        )
+        assert sub.status_code == 200
+        assert sub.json()["attempt"]["score"] == expected_score
+
+
+def test_admin_add_and_edit_batches_and_groups(client: TestClient) -> None:
+    _login(client, "admin@studentmission.in", "Admin@123")
+
+    # Admin adds a new batch with timing and matching student group
+    create_res = client.post(
+        "/api/admin/batches",
+        json={
+            "title": "Morning SSC Special Batch",
+            "category": "Competitive",
+            "target_audience": "SSC & Railway Aspirants",
+            "duration": "8 Months",
+            "mode": "Offline & Hybrid",
+            "timing": "Morning: 6:30 AM – 8:30 AM",
+            "highlights": ["Daily quant drills", "Weekly mock review"],
+            "badge": "New Batch",
+            "is_active": True,
+            "create_student_group": True,
+        },
+    )
+    assert create_res.status_code == 201
+    batch_id = create_res.json()["batch"]["id"]
+
+    # Confirm visible on public overview + matching student group created
+    pub1 = client.get("/api/public/overview").json()
+    match1 = next(c for c in pub1["courses"] if c["id"] == batch_id)
+    assert match1["timing"] == "Morning: 6:30 AM – 8:30 AM"
+    assert any(g["name"] == "Morning SSC Special Batch" for g in pub1["groups"])
+
+    # Admin edits the batch timing, mode, and title
+    edit_res = client.put(
+        f"/api/admin/batches/{batch_id}",
+        json={
+            "title": "Evening SSC Target Batch",
+            "category": "Competitive",
+            "target_audience": "SSC CGL & CHSL",
+            "duration": "9 Months",
+            "mode": "Hybrid",
+            "timing": "Evening: 5:00 PM – 7:00 PM",
+            "highlights": ["Updated mock analysis"],
+            "badge": "Updated",
+            "is_active": True,
+        },
+    )
+    assert edit_res.status_code == 200
+    assert edit_res.json()["batch"]["timing"] == "Evening: 5:00 PM – 7:00 PM"
+
+    # Confirm public overview reflects edited timing & title
+    pub2 = client.get("/api/public/overview").json()
+    match2 = next(c for c in pub2["courses"] if c["id"] == batch_id)
+    assert match2["title"] == "Evening SSC Target Batch"
+    assert match2["timing"] == "Evening: 5:00 PM – 7:00 PM"
+    assert match2["mode"] == "Hybrid"
+
+    # Admin edits a student group
+    grp_edit = client.put(
+        "/api/admin/groups/1",
+        json={"name": "Foundation Batch (6th-10th) Updated", "description": "4:00 PM - 6:00 PM"},
+    )
+    assert grp_edit.status_code == 200
+    assert grp_edit.json()["group"]["name"] == "Foundation Batch (6th-10th) Updated"
+
+
+def test_admin_teacher_bio_campus_mentors_and_track_records(client: TestClient) -> None:
+    _login(client, "admin@studentmission.in", "Admin@123")
+
+    # 1. Update solo educator bio, achievements, and photo
+    bio_res = client.put(
+        "/api/admin/teacher-profile",
+        data={
+            "teacher_name": "Vikram Aditya",
+            "teacher_title": "Founder & Solo Mentor — Student Mission 2.0",
+            "teacher_qualification": "M.Sc. Physics, B.Ed.",
+            "teacher_experience": "11 Years Teaching",
+            "teacher_bio": "Personally mentoring every learner with clear fundamentals.",
+            "teacher_achievements_json": '["Top State Ranker Mentor", "700+ Selections"]',
+        },
+        files={"photo": ("teacher.png", b"\x89PNG\r\n\x1a\nfaketeacher", "image/png")},
+    )
+    assert bio_res.status_code == 200
+
+    # 2. Update campus & helpline settings
+    set_res = client.put(
+        "/api/admin/settings",
+        json={
+            "institute_name": "Student Mission 2.0",
+            "tagline": "Personal Mentorship & Timed Practice",
+            "announcement_text": "Admissions Open for New Morning Batch!",
+            "phone": "+91 99999 88888",
+            "whatsapp": "919999988888",
+            "email": "help@studentmission.in",
+            "address": "Plot 42, Vidya Nagar, Near Central Library",
+            "timings": "Mon – Sat: 6:30 AM – 8:00 PM",
+        },
+    )
+    assert set_res.status_code == 200
+
+    # 3. Add and edit mentor card
+    m_add = client.post(
+        "/api/admin/mentors",
+        json={
+            "name": "Vikram Aditya",
+            "role_badge": "Math & Science Specialist",
+            "qualification": "M.Sc. Physics • 11 Yrs",
+            "bio": "Focuses on speed and conceptual mastery.",
+            "is_active": True,
+        },
+    )
+    assert m_add.status_code == 201
+    mentor_id = m_add.json()["mentor"]["id"]
+
+    # 4. Add and edit track record
+    t_add = client.post(
+        "/api/admin/track-records",
+        json={
+            "badge": "AIR 12 • Navodaya",
+            "title_name": "Karan Patel",
+            "description": "Timed mock tests boosted my confidence.",
+            "is_active": True,
+        },
+    )
+    assert t_add.status_code == 201
+    track_id = t_add.json()["track_record"]["id"]
+    t_edit = client.put(
+        f"/api/admin/track-records/{track_id}",
+        json={
+            "badge": "AIR 10 • Navodaya",
+            "title_name": "Karan Patel",
+            "description": "Daily practice quizzes were game changing.",
+            "is_active": True,
+        },
+    )
+    assert t_edit.status_code == 200
+
+    # Verify all reflected on public overview + teacher photo endpoint
+    pub = client.get("/api/public/overview").json()
+    assert pub["institute"]["phone"] == "+91 99999 88888"
+    assert pub["institute"]["address"] == "Plot 42, Vidya Nagar, Near Central Library"
+    assert pub["teacher_profile"]["name"] == "Vikram Aditya"
+    assert pub["teacher_profile"]["has_photo"] is True
+    assert "Top State Ranker Mentor" in pub["teacher_profile"]["achievements"]
+    assert any(m["id"] == mentor_id and m["name"] == "Vikram Aditya" for m in pub["mentors"])
+    assert any(r["id"] == track_id and r["badge"] == "AIR 10 • Navodaya" for r in pub["track_records"])
+
+    photo_res = client.get("/api/public/teacher-photo")
+    assert photo_res.status_code == 200
+    assert photo_res.content.startswith(b"\x89PNG")
+
+
+def test_health_security_headers_and_password_rotation(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok"}
+    assert health.headers.get("X-Content-Type-Options") == "nosniff"
+    assert health.headers.get("X-Frame-Options") == "SAMEORIGIN"
+
+    # Demo hints are shown in development, hidden in production
+    assert client.get("/api/auth/config").json()["show_demo_hints"] is True
+    monkeypatch.setenv("SM_ENV", "production")
+    assert client.get("/api/auth/config").json()["show_demo_hints"] is False
+    monkeypatch.setenv("SM_ENV", "development")
+
+    # Rotate admin password and verify new login works
+    _login(client, "admin@studentmission.in", "Admin@123")
+    chg = client.post(
+        "/api/auth/change-password",
+        json={"current_password": "Admin@123", "new_password": "NewStrongPassword!99"},
+    )
+    assert chg.status_code == 200
+
+    client.post("/api/auth/logout")
+    old_login = client.post("/api/auth/login", json={"email": "admin@studentmission.in", "password": "Admin@123"})
+    assert old_login.status_code == 401
+    _login(client, "admin@studentmission.in", "NewStrongPassword!99")
+
+
+
